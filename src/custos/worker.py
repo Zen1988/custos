@@ -1,19 +1,22 @@
 """Single worker process: durable VM queue and recurring scoped inventory refresh."""
 import argparse
 from datetime import datetime, timedelta, timezone
+import logging
 import os
 import time
 
-from sqlalchemy import create_engine, delete, select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from custos.audit import record
 from custos.authorization import permitted
 from custos.backend_setup import SetupError, decrypt, discover, resolve_addresses
-from custos.database import BackendConfig, Operation, RemoteSystem, SyncSchedule, VM, VMAddress, VMOperationLock
+from custos.database import BackendConfig, Operation, RemoteSystem, SyncSchedule, VM, VMAddress, VMOperationLock, create_db_engine
 from custos.vm_actions import execute, observe
 from custos.backend_health import available, set_health
 
+logger = logging.getLogger("custos.worker")
 FREQUENCIES = {"manual": None, "5min": 300, "hourly": 3600, "daily": 86400, "weekly": 604800}
 
 
@@ -106,17 +109,15 @@ def sync_backend(engine, remote_id):
                    detail="Check endpoint, certificate, secret key and provider permissions")
 
 
-def _run_once(engine):
+def refresh_backend_health(engine):
     now = datetime.now(timezone.utc)
-    from custos.console_gateway import cleanup
-    cleanup(engine)
     from custos.authorization import recent
     from custos.database import BackendHealth
     from custos.login_status import read_status
     with Session(engine) as db:
         for remote in db.scalars(select(RemoteSystem).join(BackendConfig).where(RemoteSystem.enabled.is_(True))):
             health = db.get(BackendHealth, remote.id)
-            if health and recent(health.checked_at, now, timedelta(seconds=60)):
+            if health and recent(health.checked_at, now, timedelta(seconds=45)):
                 continue
             vm = db.scalar(select(VM).where(VM.remote_system_id == remote.id, VM.enabled.is_(True)))
             healthy = bool(vm and read_status(remote, db.get(BackendConfig, remote.id), [vm]).get(vm.id, "UNKNOWN") != "UNKNOWN")
@@ -125,6 +126,13 @@ def _run_once(engine):
             if previous != ("healthy" if healthy else "unavailable"):
                 record(db, "backend.health", "healthy" if healthy else "unavailable", target=remote.id)
         db.commit()
+
+
+def _run_once(engine):
+    now = datetime.now(timezone.utc)
+    from custos.console_gateway import cleanup
+    cleanup(engine)
+    refresh_backend_health(engine)
     with Session(engine) as db:
         unresolved = list(db.scalars(select(Operation.id).where(Operation.status.in_(["unknown", "accepted"]))))
     for operation_id in unresolved:
@@ -148,6 +156,9 @@ def _run_once(engine):
         queued = list(db.scalars(select(Operation.id).where(Operation.status == "queued").order_by(Operation.created_at)))
     for operation_id in queued:
         run_operation(engine, operation_id)
+        # Keep health and console cleanup fresh between potentially long-running VM operations.
+        cleanup(engine)
+        refresh_backend_health(engine)
     with Session(engine) as db:
         schedules = list(db.scalars(select(SyncSchedule).join(RemoteSystem).where(
             RemoteSystem.enabled.is_(True), SyncSchedule.next_run_at <= now,
@@ -162,6 +173,7 @@ def _run_once(engine):
                 record(db, "backend.sync", "started", target=remote_id)
         if claimed:
             sync_backend(engine, remote_id)
+            refresh_backend_health(engine)
     from custos.syslog_forwarder import forward_pending
     forward_pending(engine)
 
@@ -180,18 +192,44 @@ def run_once(engine):
         _run_once(engine)
 
 
+def run_cycle_safe(engine):
+    """Run one worker cycle without crashing on transient DB failover errors."""
+    try:
+        run_once(engine)
+        return True
+    except SQLAlchemyError as error:
+        logger.warning("Worker database cycle failed (%s); disposing pool and retrying", type(error).__name__)
+        try:
+            engine.dispose()
+        except Exception:
+            pass
+        return False
+    except Exception as error:
+        logger.error("Worker cycle failed unexpectedly (%s)", type(error).__name__)
+        return False
+
+
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description="Custos single-process background worker")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
-    engine = create_engine(os.environ.get("CUSTOS_DATABASE_URL", "sqlite:///custos.db"))
+    engine = create_db_engine(os.environ.get("CUSTOS_DATABASE_URL", "sqlite:///custos.db"))
     from custos.rbac import attach
     attach(engine)  # Worker has read-only RBAC credentials, never admin credentials.
+    backoff = 5
     while True:
-        run_once(engine)
+        ok = run_cycle_safe(engine)
         if args.once:
+            if not ok:
+                raise SystemExit(1)
             break
-        time.sleep(5)
+        if ok:
+            backoff = 5
+            time.sleep(5)
+        else:
+            time.sleep(backoff)
+            backoff = min(30, backoff * 2)
 
 
 if __name__ == "__main__":

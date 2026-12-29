@@ -1,9 +1,8 @@
 """Trusted deployment bootstrap for the separate RBAC database."""
 import argparse
 import os
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from custos.database import Principal
+from custos.database import Principal, create_db_engine
 from custos.rbac import RbacError, attach
 
 
@@ -12,7 +11,7 @@ def main():
     parser.add_argument("command", choices=["init", "grant-admin"])
     parser.add_argument("principal_id", nargs="?")
     args = parser.parse_args()
-    engine = create_engine(os.environ.get("CUSTOS_DATABASE_URL", "sqlite:///custos.db"))
+    engine = create_db_engine(os.environ.get("CUSTOS_DATABASE_URL", "sqlite:///custos.db"))
     try:
         store = attach(engine, write_url=os.environ.get("CUSTOS_RBAC_ADMIN_DATABASE_URL"))
         if args.command == "init":

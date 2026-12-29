@@ -5,14 +5,18 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from custos.database import AuthSession, Directory, LocalCredential, Operation, Principal, RemoteSystem, Tenant, VM, VMOperationLock
+from custos.database import (AuthSession, Directory, LocalCredential, Operation, Principal, RemoteSystem,
+                             Tenant, VM, VMOperationLock, create_db_engine)
 from custos.authorization import ACTIONS, permitted, recent
 from custos.directory_auth import authenticate_directory
 from custos.local_identity import authenticate_local
 from custos.login_status import refresh_user_status
+from custos.rbac import cache_policies
+
+UNAUDITED_ENDPOINTS = frozenset({"static", "console.asset", "activity.vm_locks"})
 
 
 def create_app(config=None):
@@ -25,7 +29,7 @@ def create_app(config=None):
         app.config.update(config)
     if not app.config["SECRET_KEY"]:
         raise ValueError("Set CUSTOS_SESSION_SECRET to a persistent random secret")
-    engine = create_engine(app.config["DATABASE_URL"])
+    engine = create_db_engine(app.config["DATABASE_URL"])
     from custos.clustering import require_cluster_database
     require_cluster_database(engine)
     if not app.config.get("TESTING") or app.config.get("RBAC_DATABASE_URL"):
@@ -68,7 +72,7 @@ def create_app(config=None):
 
     @app.after_request
     def headers(response):
-        if request.endpoint != "static":
+        if request.endpoint not in UNAUDITED_ENDPOINTS:
             from custos.audit import record
             actor = session.get("principal_id") or getattr(g, "audit_actor", None)
             event = "http." + request.method.lower() + "." + (request.endpoint or "unknown")
@@ -129,6 +133,7 @@ def create_app(config=None):
     @app.get("/")
     def index():
         with Session(engine) as db:
+            cache_policies(db)
             user_id = session.get("principal_id")
             user = db.get(Principal, user_id) if user_id else None
             valid = bool(user and user.enabled and user.kind == "user")

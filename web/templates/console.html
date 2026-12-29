@@ -1,20 +1,28 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>{{ vm_name }} — Console</title>
-{% if provider == 'vcenter' %}<link rel="stylesheet" href="{{ url_for('console.asset',provider=provider,filename='wmks-all.css') }}"><script src="{{ url_for('console.asset',provider=provider,filename='jquery.min.js') }}"></script><script src="{{ url_for('console.asset',provider=provider,filename='jquery-ui.min.js') }}"></script><script src="{{ url_for('console.asset',provider=provider,filename='wmks.min.js') }}"></script>{% endif %}
-<style>body{margin:0;background:#152438;color:white;font:16px system-ui}header{padding:12px}#screen{height:calc(100vh - 60px);width:100vw}</style></head><body><header>{{ vm_name }} · <span id="status">Connecting</span> · <a href="/" style="color:white">Close console</a></header><div id="screen"></div>
+{% if client_mode == 'webmks' %}<link rel="stylesheet" href="{{ url_for('console.asset',provider='webmks',filename='wmks-all.css') }}"><script src="{{ url_for('console.asset',provider='webmks',filename='jquery.min.js') }}"></script><script src="{{ url_for('console.asset',provider='webmks',filename='jquery-ui.min.js') }}"></script><script src="{{ url_for('console.asset',provider='webmks',filename='wmks.min.js') }}"></script>{% endif %}
+<style>body{margin:0;background:#152438;color:white;font:16px system-ui}header{padding:12px;display:flex;gap:12px;align-items:center}button{font:inherit;padding:4px 10px;cursor:pointer}#screen{height:calc(100vh - 60px);width:100vw}</style></head><body><header><span>{{ vm_name }} · <span id="status">Connecting</span></span><button id="cad" type="button" hidden>Send Ctrl+Alt+Del</button><a href="/" style="color:white;margin-left:auto">Close console</a></header><div id="screen"></div>
 <script type="module">
 const endpoint = new URL('/console/ws/' + {{ console_id|tojson }}, location.href); endpoint.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
 const status = document.getElementById('status');
-{% if provider == 'vcenter' %}
+const cad = document.getElementById('cad');
+{% if client_mode == 'webmks' %}
 const consoleClient = WMKS.createWMKS('screen', {});
-consoleClient.register(WMKS.CONST.Events.CONNECTION_STATE_CHANGE, (event,data) => { status.textContent = data.state; });
+consoleClient.register(WMKS.CONST.Events.CONNECTION_STATE_CHANGE, (event,data) => { status.textContent = data.state; cad.hidden = data.state !== WMKS.CONST.ConnectionState.CONNECTED; });
+consoleClient.register(WMKS.CONST.Events.ERROR, (event,data) => { status.textContent = 'Console error' + (data && data.errorType ? ': ' + data.errorType : ''); });
+cad.addEventListener('click', () => consoleClient.sendCAD());
 consoleClient.connect(endpoint.toString());
 window.addEventListener('pagehide',()=>consoleClient.disconnect());
 {% else %}
-const {default:RFB} = await import({{ url_for('console.asset',provider=provider,filename='core/rfb.js')|tojson }});
-const consoleClient = new RFB(document.getElementById('screen'), endpoint.toString());
+const {default:RFB} = await import({{ url_for('console.asset',provider='novnc',filename='core/rfb.js')|tojson }});
+const options = {{ ({'wsProtocols': ['binary']} if provider == 'vcenter' else {})|tojson }};
+const consoleClient = new RFB(document.getElementById('screen'), endpoint.toString(), options);
 consoleClient.scaleViewport = true;
-consoleClient.addEventListener('connect',()=>status.textContent='Connected');
-consoleClient.addEventListener('disconnect',()=>status.textContent='Disconnected');
+consoleClient.addEventListener('connect', () => { status.textContent = 'Connected'; cad.hidden = false; });
+consoleClient.addEventListener('disconnect', (event) => {
+  cad.hidden = true;
+  status.textContent = event.detail && event.detail.clean ? 'Disconnected' : 'Connection failed (check Custos Activity log for reason)';
+});
+cad.addEventListener('click', () => consoleClient.sendCtrlAltDel());
 window.addEventListener('pagehide',()=>consoleClient.disconnect());
 {% endif %}
 </script></body></html>

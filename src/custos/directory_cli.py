@@ -5,11 +5,10 @@ import json
 import os
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from custos.database import Base, Directory, DirectorySyncConfig
+from custos.database import Base, Directory, DirectorySyncConfig, create_db_engine
 from custos.directory_sync import SyncError, apply_snapshot, fetch_snapshot, validate
 from custos.rbac import RbacError
 
@@ -31,9 +30,7 @@ def main():
         command.add_argument("--allow-empty", action="store_true")
     args = parser.parse_args()
     try:
-        engine = create_engine(args.database)
-        if engine.dialect.name == "sqlite":
-            event.listen(engine, "connect", lambda c, _: c.execute("PRAGMA foreign_keys=ON"))
+        engine = create_db_engine(args.database)
         if args.command == "init-db":
             Base.metadata.create_all(engine)
             print("Database tables initialized; existing schemas are not migrated.")

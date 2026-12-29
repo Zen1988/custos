@@ -4,10 +4,11 @@ import os
 from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import String, create_engine, select
+from sqlalchemy import String, select
 from sqlalchemy.engine import make_url
 from pathlib import Path
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from custos.database import create_db_engine
 
 
 class RbacBase(DeclarativeBase):
@@ -32,8 +33,8 @@ class RbacStore:
             self.cipher = Fernet(key.encode())
         except (ValueError, AttributeError):
             raise RbacError("Set an independent CUSTOS_RBAC_KEY; do not reuse the backend secret key") from None
-        self.reader = create_engine(read_url)
-        self.writer = create_engine(write_url) if write_url else None
+        self.reader = create_db_engine(read_url)
+        self.writer = create_db_engine(write_url) if write_url else None
 
     def initialize(self):
         if not self.writer:
@@ -110,6 +111,24 @@ def subject_ids(db, user):
     return {(user.id, "user")} | {(group.id, "group") for group in groups}
 
 
+def _session_policies(db, store):
+    cached = db.info.get("custos_rbac_policies")
+    if cached is not None:
+        return cached
+    return store.policies()
+
+
+def cache_policies(db):
+    """Snapshot decrypted RBAC policies once for the lifetime of a single request DB session."""
+    store = getattr(db.get_bind(), "custos_rbac_store", None)
+    if store is None:
+        return
+    try:
+        db.info["custos_rbac_policies"] = store.policies()
+    except RbacError:
+        db.info.pop("custos_rbac_policies", None)
+
+
 def administrator(db, user):
     store = getattr(db.get_bind(), "custos_rbac_store", None)
     if store is None:
@@ -117,7 +136,7 @@ def administrator(db, user):
         return db.get(AdminRole, user.id) is not None  # Legacy test/bootstrap only.
     try:
         subjects = subject_ids(db, user)
-        return any(p["role"] == "admin" and (p["subject_id"], p["subject_kind"]) in subjects for p in store.policies())
+        return any(p["role"] == "admin" and (p["subject_id"], p["subject_kind"]) in subjects for p in _session_policies(db, store))
     except (RbacError, KeyError, TypeError):
         return False
 
@@ -134,7 +153,7 @@ def allows(db, user, vm, action):
     store = db.get_bind().custos_rbac_store
     try:
         subjects = subject_ids(db, user)
-        for policy in store.policies():
+        for policy in _session_policies(db, store):
             if (policy["subject_id"], policy["subject_kind"]) not in subjects:
                 continue
             if policy["role"] == "admin":

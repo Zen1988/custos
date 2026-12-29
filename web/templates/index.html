@@ -4,7 +4,7 @@
 <body><aside><div class="brand"><div class="shield">⬡</div><strong>CUSTOS</strong></div>
 <div class="small">SECURE INFRASTRUCTURE ACCESS</div><nav><div class="selected">Virtual Machines</div><a href="{{ url_for('activity.history') }}">Activity and audit</a></nav>
 <div class="foot">{{ display_name }}<form method="post" action="{{ url_for('logout') }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Sign out</button></form></div></aside>
-<main><div class="top"><div><h1>Virtual Machines</h1><p>Your authorized infrastructure workspace</p>{% if admin %}<a href="{{ url_for('integrations.manage') }}">Integrations</a> · <a href="{{ url_for('backend.setup') }}">Add hypervisor backend</a> · <a href="{{ url_for('resources.groups') }}">Resource groups</a> · <a href="{{ url_for('guide.setup_guide') }}">Setup guide</a>{% endif %}</div></div>
+<main><div class="top"><div><h1>Virtual Machines</h1><p>Your authorized infrastructure workspace</p>{% if admin %}<a href="{{ url_for('integrations.manage') }}">Integrations</a> · <a href="{{ url_for('backend.setup') }}">Add hypervisor backend</a> · <a href="{{ url_for('resources.groups') }}">Resource groups</a> · <a href="{{ url_for('roles.mappings') }}">Role mappings</a> · <a href="{{ url_for('guide.setup_guide') }}">Setup guide</a>{% endif %}</div></div>
 <div data-backend-banner role="alert" {% if not backend_failures %}hidden{% endif %} style="padding:16px;background:#fff0e5;color:#7d3214">A backend connection is unavailable. Affected VM actions are disabled.</div>
 {% if vms %}<div class="panel"><div class="overflow">
 <table><thead><tr><th>DNS name</th><th>Status</th><th>Actions</th></tr></thead>

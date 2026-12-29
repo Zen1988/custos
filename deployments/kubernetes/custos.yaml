@@ -1,60 +1,233 @@
-# Supply an external HA PostgreSQL endpoint and the referenced Secrets before deployment.
-# Image name is a placeholder for your built/published Custos image.
+# Production HA Kubernetes manifest for Custos (web + console gateway + active/passive worker).
+#
+# Prerequisites:
+#   1. External HA PostgreSQL cluster (e.g. CloudNativePG, Patroni, or managed HA PostgreSQL)
+#      hosting two separate databases: custos_inventory and custos_rbac.
+#   2. Build/push the container image from Dockerfile and replace `custos:local` below.
+#   3. Create the two Secrets before applying:
+#
+#      kubectl create secret generic custos-runtime \
+#        --from-literal=CUSTOS_DATABASE_URL='postgresql+psycopg://custos_inventory:PASS@pg-ha.example.com:5432/custos_inventory?sslmode=verify-full&sslrootcert=/etc/custos/ca/postgres-ca.pem' \
+#        --from-literal=CUSTOS_RBAC_DATABASE_URL='postgresql+psycopg://custos_rbac_reader:PASS@pg-ha.example.com:5432/custos_rbac?sslmode=verify-full&sslrootcert=/etc/custos/ca/postgres-ca.pem' \
+#        --from-literal=CUSTOS_SESSION_SECRET='<48-byte-random>' \
+#        --from-literal=CUSTOS_ENCRYPTION_KEY='<fernet-key-1>' \
+#        --from-literal=CUSTOS_RBAC_KEY='<fernet-key-2>' \
+#        --from-literal=CUSTOS_PUBLIC_ORIGIN='https://custos.example.com' \
+#        --from-literal=CUSTOS_CONSOLE_ALLOWED_HOSTS='*.esxi.example.com,10.10.0.0/16' \
+#        --from-literal=CUSTOS_CONSOLE_TLS_MODE='thumbprint'
+#
+#      kubectl create secret generic custos-rbac-admin \
+#        --from-literal=CUSTOS_RBAC_ADMIN_DATABASE_URL='postgresql+psycopg://custos_rbac_writer:PASS@pg-ha.example.com:5432/custos_rbac?sslmode=verify-full&sslrootcert=/etc/custos/ca/postgres-ca.pem'
+#
+#   4. Run one-time DB initialization (Job or admin host):
+#      custos-directory init-db && python -m custos.rbac_cli init
+#
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: custos-web
+  labels:
+    app: custos-web
 spec:
   replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
-    matchLabels: {app: custos-web}
+    matchLabels:
+      app: custos-web
   template:
     metadata:
-      labels: {app: custos-web}
+      labels:
+        app: custos-web
     spec:
       terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: custos-web
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: web
           image: custos:local
-          ports: [{containerPort: 8080}]
+          ports:
+            - name: http
+              containerPort: 8080
           envFrom:
-            - secretRef: {name: custos-runtime}
-            - secretRef: {name: custos-rbac-admin}
+            - secretRef:
+                name: custos-runtime
+            - secretRef:
+                name: custos-rbac-admin
           env:
-            - {name: CUSTOS_CLUSTER_MODE, value: 'true'}
+            - name: CUSTOS_CLUSTER_MODE
+              value: "true"
+            - name: CUSTOS_CONSOLE_TLS_MODE
+              value: "thumbprint"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
-            requests: {cpu: 250m, memory: 256Mi}
-            limits: {cpu: '2', memory: 1Gi}
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+      volumes:
+        - name: tmp
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: custos-web
 spec:
-  selector: {app: custos-web}
-  ports: [{port: 8080, targetPort: 8080}]
+  selector:
+    app: custos-web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: custos-web-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: custos-web
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: custos-worker
+  labels:
+    app: custos-worker
 spec:
   replicas: 2
   selector:
-    matchLabels: {app: custos-worker}
+    matchLabels:
+      app: custos-worker
   template:
     metadata:
-      labels: {app: custos-worker}
+      labels:
+        app: custos-worker
     spec:
       terminationGracePeriodSeconds: 180
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: custos-worker
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: worker
           image: custos:local
-          command: [python, -m, custos.worker]
+          command: ["python", "-m", "custos.worker"]
           envFrom:
-            - secretRef: {name: custos-runtime}
+            - secretRef:
+                name: custos-runtime
           env:
-            - {name: CUSTOS_CLUSTER_MODE, value: 'true'}
+            - name: CUSTOS_CLUSTER_MODE
+              value: "true"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           resources:
-            requests: {cpu: 250m, memory: 256Mi}
-            limits: {cpu: '2', memory: 1Gi}
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: custos-worker-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: custos-worker
+---
+# Example nginx-ingress resource configured for HTTPS + 10-minute WebSocket VM consoles.
+# Replace custos.example.com and tls secretName for your cluster.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: custos-web
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "660"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "660"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-body-size: "32k"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - custos.example.com
+      secretName: custos-tls
+  rules:
+    - host: custos.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: custos-web
+                port:
+                  number: 8080

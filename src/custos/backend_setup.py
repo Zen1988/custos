@@ -113,8 +113,15 @@ def discover(endpoint, username, password, version, pem=None):
         rows = []
         session_id = content.sessionManager.currentSession.key
         for vm in objects:
-            if vm.config is None or not vm.config.instanceUuid:
-                raise SetupError("A visible VM has no readable instance UUID; check read privileges")
+            config = getattr(vm, "config", None)
+            if config is None or not getattr(config, "instanceUuid", None):
+                continue  # Skip orphaned/inaccessible/unreadable VMs instead of aborting discovery.
+            if getattr(config, "template", False):
+                continue  # Templates cannot be operated on via Custos.
+            managed_by = getattr(config, "managedBy", None)
+            ext_key = (getattr(managed_by, "extensionKey", None) or "").lower()
+            if ext_key.startswith(("com.vmware.vim.eam", "com.vmware.wcp", "com.vmware.vlcm", "com.vmware.vcintegrity")):
+                continue  # Exclude vSphere 8/9 infrastructure VMs (vCLS, Supervisor, EAM agents).
             required = sorted(set(PRIVILEGES.values()) | {"System.Read"})
             permissions = content.authorizationManager.HasPrivilegeOnEntity(vm, session_id, required)
             if len(permissions) != len(required):
@@ -123,9 +130,10 @@ def discover(endpoint, username, password, version, pem=None):
             capabilities = {action: bool(effective[privilege]) for action, privilege in PRIVILEGES.items()}
             capabilities["view"] = capabilities["view"] and bool(effective["System.Read"])
             ips = set()
-            addresses = [address for nic in vm.guest.net or [] for address in nic.ipAddress or []]
-            if vm.guest.ipAddress:
-                addresses.append(vm.guest.ipAddress)
+            guest = getattr(vm, "guest", None)
+            addresses = [address for nic in (getattr(guest, "net", None) or []) for address in (getattr(nic, "ipAddress", None) or [])]
+            if guest and getattr(guest, "ipAddress", None):
+                addresses.append(guest.ipAddress)
             for address in addresses:
                 try:
                     ip = ipaddress.ip_address(address)
@@ -133,9 +141,11 @@ def discover(endpoint, username, password, version, pem=None):
                         ips.add(str(ip))
                 except ValueError:
                     pass
-            rows.append({"uid": vm.config.instanceUuid, "ref": vm._moId, "name": vm.name,
-                "state": str(vm.runtime.powerState), "tools": str(vm.guest.toolsRunningStatus or "UNKNOWN"),
+            rows.append({"uid": config.instanceUuid, "ref": vm._moId, "name": vm.name,
+                "state": str(vm.runtime.powerState), "tools": str((guest.toolsRunningStatus if guest else None) or "UNKNOWN"),
                 "ips": sorted(ips), "capabilities": capabilities})
+        if objects and not rows:
+            raise SetupError("No eligible VMs with readable instance UUIDs were found; check read privileges and scope")
         if len({r["uid"] for r in rows}) != len(rows):
             raise SetupError("Duplicate VM UUIDs were returned; resolve inventory identity conflicts")
         return {"version": actual, "vcenter_uid": content.about.instanceUuid, "vms": rows}

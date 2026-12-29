@@ -2,8 +2,33 @@
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, ForeignKeyConstraint, JSON, String, UniqueConstraint, event
+from sqlalchemy import Boolean, DateTime, ForeignKey, ForeignKeyConstraint, Index, JSON, String, UniqueConstraint, create_engine as _create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def create_db_engine(url, **kwargs):
+    """Create a resilient SQLAlchemy engine tuned for PostgreSQL HA or local SQLite."""
+    parsed = make_url(url)
+    options = dict(kwargs)
+    if parsed.get_backend_name() == "sqlite":
+        engine = _create_engine(url, **options)
+        is_memory = not parsed.database or parsed.database == ":memory:"
+        @event.listens_for(engine, "connect")
+        def _sqlite_pragmas(dbapi_connection, _):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            if not is_memory:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.close()
+        return engine
+    options.setdefault("pool_pre_ping", True)
+    options.setdefault("pool_recycle", 300)
+    options.setdefault("pool_size", 10)
+    options.setdefault("max_overflow", 20)
+    options.setdefault("pool_timeout", 30)
+    return _create_engine(url, **options)
 
 
 def uid():
@@ -181,6 +206,11 @@ class SyncSchedule(Base):
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
+    __table_args__ = (
+        Index("ix_audit_events_occurred_at", "occurred_at"),
+        Index("ix_audit_events_actor_occurred", "actor_id", "occurred_at"),
+        Index("ix_audit_events_event", "event"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     actor_id: Mapped[str | None] = mapped_column(String(36))
@@ -195,6 +225,10 @@ class AuditEvent(Base):
 
 class Operation(Base):
     __tablename__ = "operations"
+    __table_args__ = (
+        Index("ix_operations_status_created", "status", "created_at"),
+        Index("ix_operations_vm_status", "vm_id", "status"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     actor_id: Mapped[str] = mapped_column(ForeignKey("principals.id"))
     vm_id: Mapped[str] = mapped_column(ForeignKey("vms.id"))
@@ -229,6 +263,7 @@ class BackendArchive(Base):
 
 class SyslogOutbox(Base):
     __tablename__ = "syslog_outbox"
+    __table_args__ = (Index("ix_syslog_outbox_pending", "delivered_at", "retry_at"),)
     event_id: Mapped[str] = mapped_column(ForeignKey("audit_events.id"), primary_key=True)
     delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(default=0)
@@ -237,6 +272,7 @@ class SyslogOutbox(Base):
 
 class ConsoleSession(Base):
     __tablename__ = "console_sessions"
+    __table_args__ = (Index("ix_console_sessions_state", "state"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
     actor_id: Mapped[str] = mapped_column(ForeignKey("principals.id"))
     vm_id: Mapped[str] = mapped_column(ForeignKey("vms.id"))

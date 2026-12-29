@@ -15,11 +15,15 @@ def worker_leader(engine):
     if engine.dialect.name != "postgresql":
         yield True
         return
-    # Session-level lock is held on a dedicated live connection for the complete cycle.
-    with engine.connect() as connection:
+    # Session-level lock is held on a dedicated AUTOCOMMIT connection so it is
+    # never terminated by PostgreSQL idle_in_transaction_session_timeout.
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
         acquired = bool(connection.execute(text("SELECT pg_try_advisory_lock(7219134052841)")).scalar())
         try:
             yield acquired
         finally:
             if acquired:
-                connection.execute(text("SELECT pg_advisory_unlock(7219134052841)"))
+                try:
+                    connection.execute(text("SELECT pg_advisory_unlock(7219134052841)"))
+                except Exception:
+                    pass  # Dropped connection automatically releases session advisory locks.

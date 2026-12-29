@@ -22,6 +22,8 @@ def vm_locks():
         abort(401)
     result = {}
     with Session(current_app.extensions["custos_engine"]) as db:
+        from custos.rbac import cache_policies
+        cache_policies(db)
         for vm in db.scalars(select(VM).where(VM.enabled.is_(True))):
             if not permitted(db, actor, vm.id, "view", inventory_max_age=None):
                 continue
