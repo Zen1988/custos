@@ -39,16 +39,21 @@ def run_operation(engine, operation_id):
             provider_identity = remote.service_username + " @ " + remote.name
             if not available(db, remote.id):
                 raise SetupError("Backend unavailable; operation was not dispatched")
+            perm_action = "snapshot" if op.action in {"snapshot_revert", "snapshot_delete"} else op.action
             if (not permitted(db, op.actor_id, vm.id, "view", inventory_max_age=None)
-                or not permitted(db, op.actor_id, vm.id, op.action, inventory_max_age=None)
+                or not permitted(db, op.actor_id, vm.id, perm_action, inventory_max_age=None)
                 or not config or vm.provider_uid not in config.scope["vm_uids"]):
                 raise SetupError("Access revoked or VM outside registered scope")
             def task_recorded(task_id):
                 with Session(engine) as task_db, task_db.begin():
                     task_db.get(Operation, operation_id).provider_task = task_id
+            op_params = op.params
             # End the read transaction before a separate task-record transaction.
             db.commit()
-            status = execute(remote, config, vm, op.action, op.id, task_recorded)
+            if op_params:
+                status = execute(remote, config, vm, op.action, op.id, task_recorded, params=op_params)
+            else:
+                status = execute(remote, config, vm, op.action, op.id, task_recorded)
         except SetupError as error:
             failure_detail = str(error)
             status = "failed"
@@ -58,9 +63,12 @@ def run_operation(engine, operation_id):
     with Session(engine) as db, db.begin():
         op = db.get(Operation, operation_id)
         op.status = status
+        params = op.params or {}
+        snap_label = params.get("snapshot_name") or params.get("name") or params.get("snapshot_id")
+        snap_info = ("; snapshot " + str(snap_label)[:80]) if snap_label else ""
         record(db, "vm." + op.action, status, actor_id=op.actor_id, target=op.vm_id,
                correlation_id=op.id, detail="Provider " + provider_identity + "; task " +
-               (op.provider_task or "not returned") + ("; " + failure_detail if failure_detail else ""))
+               (op.provider_task or "not returned") + snap_info + ("; " + failure_detail if failure_detail else ""))
         # Ambiguous/guest-accepted actions retain the lock until an admin reconciles outcome.
         if status in {"succeeded", "failed"}:
             db.execute(delete(VMOperationLock).where(VMOperationLock.operation_id == op.id))

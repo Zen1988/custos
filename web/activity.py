@@ -44,7 +44,7 @@ def submit(vm_id, action):
     engine = current_app.extensions["custos_engine"]
     try:
         with Session(engine) as db, db.begin():
-            if action not in EXECUTABLE or not permitted(db, actor, vm_id, "view", inventory_max_age=None) or not permitted(db, actor, vm_id, action, inventory_max_age=None):
+            if action not in (EXECUTABLE - {"snapshot_revert", "snapshot_delete"}) or not permitted(db, actor, vm_id, "view", inventory_max_age=None) or not permitted(db, actor, vm_id, action, inventory_max_age=None):
                 abort(403)
             if request.form.get("confirm") != "yes":
                 abort(400)

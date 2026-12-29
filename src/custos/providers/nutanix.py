@@ -160,7 +160,29 @@ def read_status(remote, config, records):
     return result
 
 
-def execute(remote, config, vm_record, action, operation_id, task_recorded):
+def list_snapshots(remote, config, vm_record):
+    try:
+        with client_for(remote, config) as client:
+            verify_identity(client, config)
+            points = [point for point in client.list(RECOVERY) if any(
+                vm.get("vmExtId") == vm_record.provider_uid for vm in point.get("vmRecoveryPoints", []))]
+            return [{
+                "id": point["extId"],
+                "name": point.get("name") or point["extId"],
+                "description": f"Expires {point.get('expirationTime')}" if point.get("expirationTime") else "",
+                "created_at": point.get("creationTime") or "",
+                "state": point.get("recoveryPointType") or "",
+                "current": False,
+                "depth": 0,
+            } for point in points]
+    except SetupError:
+        raise
+    except Exception:
+        raise SetupError("Unable to read Nutanix recovery points") from None
+
+
+def execute(remote, config, vm_record, action, operation_id, task_recorded, params=None):
+    params = params or {}
     submitted = False
     try:
         with client_for(remote, config) as client:
@@ -169,7 +191,9 @@ def execute(remote, config, vm_record, action, operation_id, task_recorded):
             row = response.json()["data"]
             if row["extId"] != vm_record.provider_uid or vm_record.provider_ref != vm_record.provider_uid or row.get("isAgentVm"):
                 raise SetupError("Nutanix VM identity changed or target is an infrastructure agent VM")
-            if action not in set(ACTIONS) | {"snapshot"}:
+            if action == "snapshot_revert":
+                raise SetupError("Nutanix AHV v4 recovery points restore as a new VM and do not support in-place revert")
+            if action not in set(ACTIONS) | {"snapshot", "snapshot_delete"}:
                 raise SetupError("Unsupported Nutanix action")
             if action == "start" and row.get("powerState") != "OFF":
                 raise SetupError("Start requires a powered-off VM")
@@ -178,15 +202,29 @@ def execute(remote, config, vm_record, action, operation_id, task_recorded):
             if action in {"stop", "reboot"} and not (row.get("guestTools") or {}).get("isReachable"):
                 raise SetupError("Reachable Nutanix Guest Tools are required; no hard-action fallback is allowed")
             headers = {"Ntnx-Request-Id": operation_id}
+            method = "POST"
             if action == "snapshot":
                 points = [point for point in client.list(RECOVERY) if any(
                     vm.get("vmExtId") == vm_record.provider_uid for vm in point.get("vmRecoveryPoints", []))]
                 if len(points) >= 3:
-                    raise SetupError("Snapshot/recovery-point limit reached (3)")
-                body = {"name": "custos-" + operation_id, "recoveryPointType": "CRASH_CONSISTENT",
+                    raise SetupError("Snapshot/recovery-point limit reached (3); delete an existing recovery point first")
+                label = (params.get("name") or "").strip()[:80]
+                body = {"name": label or ("custos-" + operation_id), "recoveryPointType": "CRASH_CONSISTENT",
                     "expirationTime": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
                     "vmRecoveryPoints": [{"vmExtId": vm_record.provider_uid}]}
                 path = RECOVERY
+            elif action == "snapshot_delete":
+                snap_id = (params.get("snapshot_id") or "").strip()
+                if not snap_id:
+                    raise SetupError("Recovery point identifier is required")
+                points = client.list(RECOVERY)
+                match = next((p for p in points if p.get("extId") == snap_id), None)
+                vm_ids = [v.get("vmExtId") for v in (match.get("vmRecoveryPoints", []) if match else [])]
+                if not match or vm_ids != [vm_record.provider_uid]:
+                    raise SetupError("Recovery point does not belong exclusively to this VM")
+                method = "DELETE"
+                path = RECOVERY + "/" + quote(snap_id, safe="")
+                body = None
             else:
                 etag = response.headers.get("ETag")
                 if not etag:
@@ -195,7 +233,7 @@ def execute(remote, config, vm_record, action, operation_id, task_recorded):
                 path = VMS + "/" + str(UUID(vm_record.provider_uid)) + "/$actions/" + ACTIONS[action]
                 body = {} if action in {"stop", "reboot"} else None
             submitted = True
-            response = client.request("POST", path, headers=headers, json=body)
+            response = client.request(method, path, headers=headers, json=body)
             task_id = response.json().get("data", {}).get("extId")
             if not task_id:
                 return "unknown"

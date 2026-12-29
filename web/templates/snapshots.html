@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ vm_name }} — Snapshots</title>
+<style>
+body{font:15px system-ui;margin:32px;color:#152438;background:#f7f9fc}
+main{max-width:1100px;margin:0 auto;background:#fff;padding:28px;border-radius:12px;border:1px solid #e1e7ef}
+table{border-collapse:collapse;width:100%;margin-top:16px}
+td,th{padding:10px;text-align:left;border-bottom:1px solid #e4e9f0;vertical-align:top}
+label{display:block;margin:8px 0}
+input[type=text]{padding:6px;width:320px;max-width:100%}
+button{font:inherit;padding:6px 12px;cursor:pointer}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#e6f4ea;color:#137333;font-weight:600}
+.warn{background:#fff0e5;color:#7d3214;padding:12px;border-radius:8px;margin:12px 0}
+.actions form{margin:6px 0;padding:8px;background:#f8fafc;border-radius:6px;border:1px solid #e6ecf2}
+.danger{background:#c62828;color:#fff;border:none;border-radius:4px}
+.revert{background:#1565c0;color:#fff;border:none;border-radius:4px}
+</style></head><body><main>
+<h1>Snapshots — {{ vm_name }}</h1>
+<p><a href="{{ url_for('index') }}">Back to Workspace</a> · <a href="{{ url_for('activity.history') }}">Activity and audit</a> · Provider: {{ provider }} · Status: <strong>{{ lock_text }}</strong> · Count: <strong>{{ snapshots|length }} / 3</strong></p>
+{% if error %}<div class="warn" role="alert">{{ error }}</div>{% endif %}
+
+{% if can_manage %}
+<section>
+<h2>Create snapshot</h2>
+{% if snapshots|length >= 3 %}
+<p class="warn">This VM has reached the maximum of 3 snapshots. Delete an older snapshot below before creating a new one.</p>
+{% else %}
+<form method="post" action="{{ url_for('snapshots.create', vm_id=vm_id) }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}-create">
+  <label>Snapshot name (optional) <input type="text" name="name" maxlength="80" placeholder="e.g. before-patch-dec29" {% if locked %}disabled{% endif %}></label>
+  <label>Notes / reason (optional) <input type="text" name="description" maxlength="300" placeholder="Change ticket or reason" {% if locked %}disabled{% endif %}></label>
+  <label><input type="checkbox" name="confirm" value="yes" required {% if locked %}disabled{% endif %}> Confirm create snapshot (disk-only, no memory dump)</label>
+  <button type="submit" {% if locked %}disabled{% endif %}>Create snapshot</button>
+</form>
+{% endif %}
+</section>
+{% endif %}
+
+<section>
+<h2>Existing snapshots</h2>
+{% if snapshots %}
+<table>
+<thead><tr><th>Snapshot</th><th>Created (UTC)</th><th>State</th><th>Description</th>{% if can_manage %}<th>Actions</th>{% endif %}</tr></thead>
+<tbody>
+{% for snap in snapshots %}
+<tr>
+  <td style="padding-left:{{ 10 + snap.depth * 20 }}px">
+    {% if snap.depth > 0 %}↳ {% endif %}<strong>{{ snap.name }}</strong>
+    {% if snap.current %}<span class="badge">Current</span>{% endif %}
+    <br><small><code>{{ snap.id }}</code></small>
+  </td>
+  <td>{{ snap.created_at or '—' }}</td>
+  <td>{{ snap.state or '—' }}</td>
+  <td>{{ snap.description or '—' }}</td>
+  {% if can_manage %}
+  <td class="actions">
+    {% if provider == 'vcenter' %}
+    <form method="post" action="{{ url_for('snapshots.revert', vm_id=vm_id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}-revert-{{ loop.index }}">
+      <input type="hidden" name="snapshot_id" value="{{ snap.id }}">
+      <input type="hidden" name="snapshot_name" value="{{ snap.name }}">
+      <label><input type="checkbox" name="confirm" value="yes" required {% if locked %}disabled{% endif %}> Confirm restore (overwrites current VM state)</label>
+      <button type="submit" class="revert" {% if locked %}disabled{% endif %}>Restore / Revert</button>
+    </form>
+    {% endif %}
+    <form method="post" action="{{ url_for('snapshots.remove', vm_id=vm_id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}-delete-{{ loop.index }}">
+      <input type="hidden" name="snapshot_id" value="{{ snap.id }}">
+      <input type="hidden" name="snapshot_name" value="{{ snap.name }}">
+      <label><input type="checkbox" name="confirm" value="yes" required {% if locked %}disabled{% endif %}> Confirm delete snapshot</label>
+      <button type="submit" class="danger" {% if locked %}disabled{% endif %}>Delete</button>
+    </form>
+  </td>
+  {% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+{% else %}
+<p>No snapshots exist on this VM.</p>
+{% endif %}
+</section>
+</main></body></html>

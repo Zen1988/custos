@@ -9,9 +9,9 @@ import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-from sqlalchemy import DateTime, func, select
+from sqlalchemy import DateTime, func, inspect as sa_inspect, select
 
-from custos.database import Base, create_db_engine
+from custos.database import Base, create_db_engine, ensure_schema_upgrades
 from custos.rbac import RbacBase
 
 
@@ -36,10 +36,16 @@ def migrate_metadata(source_url, target_url, metadata, *, init_schema=False, dry
     try:
         if init_schema and not dry_run:
             metadata.create_all(target)
+            if metadata is Base.metadata:
+                ensure_schema_upgrades(target)
+        src_inspector = sa_inspect(source)
         summary = {}
         with source.connect() as src_conn:
             if dry_run:
                 for table in metadata.sorted_tables:
+                    if not src_inspector.has_table(table.name):
+                        summary[table.name] = {"source_rows": 0, "copied_rows": 0}
+                        continue
                     src_count = src_conn.execute(select(func.count()).select_from(table)).scalar_one()
                     summary[table.name] = {"source_rows": src_count, "copied_rows": 0}
                 return summary
@@ -52,10 +58,15 @@ def migrate_metadata(source_url, target_url, metadata, *, init_schema=False, dry
                             "refusing to overwrite a non-empty database."
                         )
                 for table in metadata.sorted_tables:
+                    if not src_inspector.has_table(table.name):
+                        summary[table.name] = {"source_rows": 0, "copied_rows": 0}
+                        continue
+                    src_cols = {c["name"] for c in src_inspector.get_columns(table.name)}
+                    selectable = [col for col in table.columns if col.name in src_cols]
                     src_count = src_conn.execute(select(func.count()).select_from(table)).scalar_one()
                     copied = 0
                     if src_count > 0:
-                        result = src_conn.execute(select(table))
+                        result = src_conn.execute(select(*selectable))
                         while True:
                             chunk = result.mappings().fetchmany(batch_size)
                             if not chunk:

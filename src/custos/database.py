@@ -237,6 +237,7 @@ class Operation(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     provider_task: Mapped[str | None] = mapped_column(String(200))
     idempotency_key: Mapped[str] = mapped_column(String(100), unique=True)
+    params: Mapped[dict | None] = mapped_column(JSON, default=None)
 
 
 class VMOperationLock(Base):
@@ -301,3 +302,14 @@ def enqueue_syslog(mapper, connection, target):
 @event.listens_for(AuditEvent, "before_delete")
 def immutable_audit(mapper, connection, target):
     raise ValueError("Audit records are append-only")
+
+
+def ensure_schema_upgrades(engine):
+    """Apply additive schema upgrades for existing deployments when running init-db."""
+    from sqlalchemy import inspect as sa_inspect, text
+    inspector = sa_inspect(engine)
+    if inspector.has_table("operations"):
+        columns = {col["name"] for col in inspector.get_columns("operations")}
+        if "params" not in columns:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE operations ADD COLUMN params JSON"))

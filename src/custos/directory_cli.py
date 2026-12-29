@@ -8,7 +8,7 @@ from pathlib import Path
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from custos.database import Base, Directory, DirectorySyncConfig, create_db_engine
+from custos.database import Base, Directory, DirectorySyncConfig, create_db_engine, ensure_schema_upgrades
 from custos.directory_sync import SyncError, apply_snapshot, fetch_snapshot, validate
 from custos.rbac import RbacError
 
@@ -33,7 +33,8 @@ def main():
         engine = create_db_engine(args.database)
         if args.command == "init-db":
             Base.metadata.create_all(engine)
-            print("Database tables initialized; existing schemas are not migrated.")
+            ensure_schema_upgrades(engine)
+            print("Database tables initialized and additive schema upgrades applied.")
             return 0
         with Session(engine) as session, session.begin():
             if args.command == "local-user-create":

@@ -57,6 +57,8 @@ def create_app(config=None):
     app.register_blueprint(integrations_blueprint)
     from web.console import blueprint as console_blueprint
     app.register_blueprint(console_blueprint)
+    from web.snapshots import blueprint as snapshots_blueprint
+    app.register_blueprint(snapshots_blueprint)
     from web.setup_guide import blueprint as guide_blueprint
     app.register_blueprint(guide_blueprint)
 
