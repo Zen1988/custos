@@ -191,9 +191,7 @@ def execute(remote, config, vm_record, action, operation_id, task_recorded, para
             row = response.json()["data"]
             if row["extId"] != vm_record.provider_uid or vm_record.provider_ref != vm_record.provider_uid or row.get("isAgentVm"):
                 raise SetupError("Nutanix VM identity changed or target is an infrastructure agent VM")
-            if action == "snapshot_revert":
-                raise SetupError("Nutanix AHV v4 recovery points restore as a new VM and do not support in-place revert")
-            if action not in set(ACTIONS) | {"snapshot", "snapshot_delete"}:
+            if action not in set(ACTIONS) | {"snapshot", "snapshot_revert", "snapshot_delete"}:
                 raise SetupError("Unsupported Nutanix action")
             if action == "start" and row.get("powerState") != "OFF":
                 raise SetupError("Start requires a powered-off VM")
@@ -213,15 +211,33 @@ def execute(remote, config, vm_record, action, operation_id, task_recorded, para
                     "expirationTime": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
                     "vmRecoveryPoints": [{"vmExtId": vm_record.provider_uid}]}
                 path = RECOVERY
+            elif action == "snapshot_revert":
+                snap_id = (params.get("snapshot_id") or "").strip()
+                if not snap_id:
+                    raise SetupError("Recovery point identifier is required")
+                rp_data = client.request("GET", RECOVERY + "/" + quote(snap_id, safe="")).json().get("data") or {}
+                vm_rps = [v for v in rp_data.get("vmRecoveryPoints", []) if v.get("vmExtId") == vm_record.provider_uid]
+                if len(vm_rps) != 1 or not vm_rps[0].get("extId"):
+                    raise SetupError("Recovery point does not contain a valid snapshot for this VM")
+                etag = response.headers.get("ETag")
+                if not etag:
+                    raise SetupError("Nutanix did not supply a VM ETag; revert was not submitted")
+                headers["If-Match"] = etag
+                path = VMS + "/" + str(UUID(vm_record.provider_uid)) + "/$actions/revert"
+                body = {"vmRecoveryPointExtId": vm_rps[0]["extId"]}
             elif action == "snapshot_delete":
                 snap_id = (params.get("snapshot_id") or "").strip()
                 if not snap_id:
                     raise SetupError("Recovery point identifier is required")
-                points = client.list(RECOVERY)
-                match = next((p for p in points if p.get("extId") == snap_id), None)
-                vm_ids = [v.get("vmExtId") for v in (match.get("vmRecoveryPoints", []) if match else [])]
-                if not match or vm_ids != [vm_record.provider_uid]:
+                rp_response = client.request("GET", RECOVERY + "/" + quote(snap_id, safe=""))
+                rp_data = rp_response.json().get("data") or {}
+                vm_ids = [v.get("vmExtId") for v in rp_data.get("vmRecoveryPoints", [])]
+                if vm_ids != [vm_record.provider_uid]:
                     raise SetupError("Recovery point does not belong exclusively to this VM")
+                rp_etag = rp_response.headers.get("ETag")
+                if not rp_etag:
+                    raise SetupError("Nutanix did not supply a recovery-point ETag; delete was not submitted")
+                headers["If-Match"] = rp_etag
                 method = "DELETE"
                 path = RECOVERY + "/" + quote(snap_id, safe="")
                 body = None

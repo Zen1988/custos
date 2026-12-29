@@ -39,8 +39,6 @@ def _queue_snapshot_op(vm_id, action, params):
             remote = db.scalar(select(RemoteSystem).where(RemoteSystem.id == vm.remote_system_id).with_for_update())
             if not available(db, remote.id):
                 return "Backend unavailable; snapshot actions are disabled.", 409
-            if action == "snapshot_revert" and remote.provider == "nutanix":
-                return "Nutanix AHV v4 recovery points do not support in-place revert.", 409
             config = db.get(BackendConfig, remote.id)
             if not config or vm.provider_uid not in config.scope["vm_uids"]:
                 abort(409)

@@ -55,7 +55,6 @@ button{font:inherit;padding:6px 12px;cursor:pointer}
   <td>{{ snap.description or '—' }}</td>
   {% if can_manage %}
   <td class="actions">
-    {% if provider == 'vcenter' %}
     <form method="post" action="{{ url_for('snapshots.revert', vm_id=vm_id) }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}-revert-{{ loop.index }}">
@@ -64,7 +63,6 @@ button{font:inherit;padding:6px 12px;cursor:pointer}
       <label><input type="checkbox" name="confirm" value="yes" required {% if locked %}disabled{% endif %}> Confirm restore (overwrites current VM state)</label>
       <button type="submit" class="revert" {% if locked %}disabled{% endif %}>Restore / Revert</button>
     </form>
-    {% endif %}
     <form method="post" action="{{ url_for('snapshots.remove', vm_id=vm_id) }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}-delete-{{ loop.index }}">

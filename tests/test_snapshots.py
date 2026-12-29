@@ -119,36 +119,74 @@ class NutanixSnapshotTests(unittest.TestCase):
                                       trusted_pem=None, encrypted_password="enc")
         self.vm = SimpleNamespace(id="vm", provider_uid=self.uid, provider_ref=self.uid)
 
-    def test_list_delete_and_reject_revert_on_nutanix(self):
+    def test_list_revert_and_delete_on_nutanix(self):
+        other_vm = str(uuid4())
+        rp_single = {
+            "extId": "rp-1", "name": "before-patch", "creationTime": "2026-12-29T10:00:00Z",
+            "expirationTime": "2027-01-05T10:00:00Z", "recoveryPointType": "CRASH_CONSISTENT",
+            "vmRecoveryPoints": [{"extId": "vm-rp-1", "vmExtId": self.uid}],
+        }
+        rp_shared = {
+            "extId": "rp-shared", "name": "multi-vm",
+            "vmRecoveryPoints": [{"extId": "vm-rp-a", "vmExtId": self.uid}, {"extId": "vm-rp-b", "vmExtId": other_vm}],
+        }
+        rp_foreign = {
+            "extId": "rp-other", "name": "other-vm-only",
+            "vmRecoveryPoints": [{"extId": "vm-rp-z", "vmExtId": other_vm}],
+        }
+        rp_map = {"rp-1": rp_single, "rp-shared": rp_shared, "rp-other": rp_foreign}
+
+        calls = []
+        def fake_request(method, path, **kwargs):
+            calls.append((method, path, kwargs))
+            if method == "GET" and path.startswith("/api/dataprotection/v4.0/config/recovery-points/"):
+                rp_id = path.rsplit("/", 1)[-1]
+                return Mock(headers={"ETag": "rp-etag-1"}, json=Mock(return_value={"data": rp_map[rp_id]}))
+            return Mock(json=Mock(return_value={"data": {"extId": "task-1"}}))
+
         client = Mock()
         client.identity.return_value = "pc-1"
-        client.vm.return_value = Mock(headers={"ETag": "e1"}, json=Mock(return_value={
+        client.vm.return_value = Mock(headers={"ETag": "vm-etag-1"}, json=Mock(return_value={
             "data": {"extId": self.uid, "powerState": "ON", "guestTools": {"isReachable": True}}}))
-        client.list.return_value = [
-            {"extId": "rp-1", "name": "before-patch", "creationTime": "2026-12-29T10:00:00Z",
-             "expirationTime": "2027-01-05T10:00:00Z", "recoveryPointType": "CRASH_CONSISTENT",
-             "vmRecoveryPoints": [{"vmExtId": self.uid}]},
-            {"extId": "rp-shared", "name": "multi-vm",
-             "vmRecoveryPoints": [{"vmExtId": self.uid}, {"vmExtId": str(uuid4())}]},
-        ]
-        client.request.return_value = Mock(json=Mock(return_value={"data": {"extId": "task-del"}}))
+        client.list.return_value = [rp_single, rp_shared]
+        client.request.side_effect = fake_request
         client.task_result.return_value = "succeeded"
 
         with patch("custos.providers.nutanix.client_for") as factory:
             factory.return_value.__enter__.return_value = client
             snaps = nutanix_list_snapshots(self.remote, self.config, self.vm)
             self.assertEqual([s["id"] for s in snaps], ["rp-1", "rp-shared"])
-            with self.assertRaisesRegex(SetupError, "do not support in-place revert"):
-                nutanix_execute(self.remote, self.config, self.vm, "snapshot_revert", "op-1", Mock(),
-                                params={"snapshot_id": "rp-1"})
+
+            # In-place VM revert uses vmRecoveryPointExtId + VM ETag.
+            cb = Mock()
+            res = nutanix_execute(self.remote, self.config, self.vm, "snapshot_revert", "op-rev", cb,
+                                  params={"snapshot_id": "rp-1"})
+            self.assertEqual(res, "succeeded")
+            cb.assert_called_once_with("task-1")
+            method, path, kwargs = calls[-1]
+            self.assertEqual(method, "POST")
+            self.assertEqual(path, f"/api/vmm/v4.0/ahv/config/vms/{self.uid}/$actions/revert")
+            self.assertEqual(kwargs["json"], {"vmRecoveryPointExtId": "vm-rp-1"})
+            self.assertEqual(kwargs["headers"]["If-Match"], "vm-etag-1")
+
+            # Cross-VM recovery point revert must fail closed.
+            with self.assertRaisesRegex(SetupError, "valid snapshot for this VM"):
+                nutanix_execute(self.remote, self.config, self.vm, "snapshot_revert", "op-bad", Mock(),
+                                params={"snapshot_id": "rp-other"})
+
             # Multi-VM recovery point must not be deletable from a single VM view.
             with self.assertRaisesRegex(SetupError, "exclusively"):
                 nutanix_execute(self.remote, self.config, self.vm, "snapshot_delete", "op-2", Mock(),
                                 params={"snapshot_id": "rp-shared"})
+
+            # Single-VM recovery point delete sends DELETE with recovery-point ETag.
             res = nutanix_execute(self.remote, self.config, self.vm, "snapshot_delete", "op-3", Mock(),
                                   params={"snapshot_id": "rp-1"})
             self.assertEqual(res, "succeeded")
-            self.assertEqual(client.request.call_args.args[0], "DELETE")
+            method, path, kwargs = calls[-1]
+            self.assertEqual(method, "DELETE")
+            self.assertEqual(path, "/api/dataprotection/v4.0/config/recovery-points/rp-1")
+            self.assertEqual(kwargs["headers"]["If-Match"], "rp-etag-1")
 
 
 class SnapshotWebAndWorkerTests(unittest.TestCase):
